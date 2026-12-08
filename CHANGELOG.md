@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.1.2 — 2026-12-08
+
+Fixes from the Codex review of 1.1.1 (every finding re-checked against
+the code before fixing; one — redaction corrupting JSON — was already
+guarded by the >= 8-char key rule in `_redact` and needed no change):
+
+- **Upload denylist is now case-insensitive.** On a case-insensitive
+  filesystem (macOS default), `~/.SSH/id_rsa` slipped past the
+  lowercase denylist; the API-key-file comparison is case-folded too.
+- **Upload reads through one `O_NOFOLLOW` descriptor** — stat and read
+  on the same fd, so the validated path cannot be swapped (symlink or
+  replacement) between check and read, and symlinks are refused.
+- **Start and load guards fail closed.** If the status call errors or
+  times out, a confirmed start (and now a confirmed load) is refused
+  rather than proceeding unverified. Phase detection also falls back
+  to the top-level status fields when the nested training object has
+  none. Loads during an active training run are refused outright.
+- **Check-then-act race narrowed** with a cross-process file lock
+  around the status check + start/load calls.
+- **Cancel with an explicit null `id`** is an error instead of
+  silently cancelling the current job of that kind.
+- **`load_model` export targets** must be relative names — absolute
+  paths and `..` are refused, matching the schema.
+- **`repo_id`** must be a non-empty string whenever present, not only
+  when pushing to the hub.
+- **Non-finite numbers** (NaN/Infinity) in Studio results are
+  stringified so output stays strict JSON; in outbound configs they
+  are refused before sending instead of producing an invalid request.
+- **Quantization precedence:** an explicit top-level `quantization`
+  now beats a nested `args.quantization_method`.
+- Regression tests for the whole batch (suite is now 20 tests).
+
 ## 1.1.1 — 2026-12-08
 
 Fixes from the Grok-Local (Qwen4-35B-A3B, LM Studio) probe review of

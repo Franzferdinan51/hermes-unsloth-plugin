@@ -136,7 +136,7 @@ def test_registration_and_manifest():
         assert f"- {name}" in manifest, f"{name} missing from plugin.yaml"
         assert f"`{name}`" in (PLUGIN_DIR / "README.md").read_text(), \
             f"{name} missing from README tool table"
-    assert 'version: 1.1.1' in manifest
+    assert 'version: 1.1.2' in manifest
     assert "config_schema:" in manifest and "\nconfig:\n" not in manifest
     print(f"ok: registered {len(ctx.tools)} tools + skill, manifest/README agree")
 
@@ -466,6 +466,99 @@ def test_url_encoded_ip_bypasses():
         assert TOOLS._studio_url()[1] is None, good  # encoded loopback is still loopback
     assert opener.calls == []
     print("ok: encoded-IP metadata addresses refused; encoded loopback still works")
+
+
+def _strict_loads(text):
+    def _bad(x):
+        raise ValueError(f"non-strict JSON constant {x}")
+    return json.loads(text, parse_constant=_bad)
+
+
+def test_codex_review_batch():
+    # Regression batch for the Codex review of 1.1.1 (each item was
+    # checked against the code before fixing; one finding — redaction
+    # corrupting JSON — was already guarded by the >= 8-char key rule).
+    key_on()
+    import tempfile as _tf
+    # 1. denylist is case-insensitive (macOS FS is): .SSH must refuse
+    out = json.loads(TOOLS.upload_dataset({"path": "/tmp/x/.SSH/evil.jsonl", "confirm": "UPLOAD"}))
+    assert "credential or config directory" in out["error"], out
+    # 2. a symlinked dataset is refused (single O_NOFOLLOW open)
+    with _tf.TemporaryDirectory() as td:
+        real = Path(td) / "real.jsonl"
+        real.write_text('{"a": 1}\n')
+        link = Path(td) / "link.jsonl"
+        link.symlink_to(real)
+        out = json.loads(TOOLS.upload_dataset({"path": str(link), "confirm": "UPLOAD"}))
+        assert "error" in out, out
+        install_opener(lambda p, r: rpc_result({"ok": True}))
+        out = json.loads(TOOLS.upload_dataset({"path": str(real), "confirm": "UPLOAD"}))
+        assert out["local"]["filename"] == "real.jsonl", out
+    # 3. start guard fails CLOSED when status cannot be verified
+    def boom(payload, req):
+        raise TimeoutError("timed out")
+    opener = install_opener(boom)
+    out = json.loads(TOOLS.start_training(
+        {"config": {"model_name": "x"}, "confirm": "START",
+         "validate_only": False}))
+    assert "could not verify" in out["error"], out
+    assert [c["payload"]["params"]["name"] for c in opener.calls] == ["studio_status"]
+    # 4. top-level phase wins when the nested object has none
+    def top_phase(payload, req):
+        return rpc_result({"phase": "training", "training": {}, "job_id": "j9"})
+    install_opener(top_phase)
+    out = json.loads(TOOLS.start_training(
+        {"config": {"model_name": "x"}, "confirm": "START",
+         "validate_only": False}))
+    assert "already in progress" in out["error"] and "j9" in out["error"], out
+    # 5. load_model refuses during training, and on unverifiable status
+    out = json.loads(TOOLS.load_model({"model": "m", "confirm": "LOAD"}))
+    assert "training job is in progress" in out["error"], out
+    install_opener(boom)
+    out = json.loads(TOOLS.load_model({"model": "m", "confirm": "LOAD"}))
+    assert "could not verify" in out["error"], out
+    # 6. load export path traversal refused before any call
+    opener = install_opener(lambda p, r: rpc_result({}))
+    for bad in ("../secret", "/abs/path"):
+        out = json.loads(TOOLS.load_model({"export": bad, "confirm": "LOAD"}))
+        assert "relative to" in out["error"], (bad, out)
+    assert opener.calls == []
+    # 7. cancel with an explicit null id errors instead of cancelling current
+    out = json.loads(TOOLS.cancel_job({"kind": "training", "id": None,
+                                       "confirm": "STOP"}))
+    assert "explicit null id" in out["error"], out
+    assert opener.calls == []
+    # 8. repo_id must be a string even when not pushing
+    out = json.loads(TOOLS.export_model({
+        "checkpoint": "run1", "format": "gguf", "save_directory": "out",
+        "confirm": "EXPORT", "args": {"repo_id": 123}}))
+    assert "repo_id must be a non-empty string" in out["error"], out
+    # 9. non-finite numbers in a RESULT become strings, output stays strict JSON
+    install_opener(lambda p, r: rpc_result({"loss": float("nan"),
+                                            "acc": float("inf")}))
+    out = TOOLS.studio_status({})
+    _strict_loads(out)
+    assert '"nan"' in out and '"inf"' in out, out
+    # 10. non-finite numbers in a REQUEST are refused before sending
+    opener = install_opener(lambda p, r: rpc_result({}))
+    out = json.loads(TOOLS.start_training(
+        {"config": {"lr": float("inf")}, "validate_only": True}))
+    assert "non-finite" in out["error"], out
+    assert opener.calls == []
+    # 11. explicit top-level quantization beats nested quantization_method
+    seen = {}
+    def capture(payload, req):
+        seen.update(payload["params"]["arguments"])
+        return rpc_result({"job_id": "e1"})
+    install_opener(capture)
+    out = json.loads(TOOLS.export_model({
+        "checkpoint": "run1", "format": "gguf", "save_directory": "out",
+        "confirm": "EXPORT", "quantization": "q4_k_m",
+        "args": {"quantization_method": "q8_0"}}))
+    assert seen.get("quantization_method") == "q4_k_m", seen
+    print("ok: Codex batch — case denylist, symlink, fail-closed guards, "
+          "phase fallback, load guard, traversal, null id, repo_id, "
+          "non-finite JSON both ways, quantization precedence")
 
 
 TESTS = [v for k, v in sorted(list(globals().items())) if k.startswith("test_")]

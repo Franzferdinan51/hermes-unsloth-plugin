@@ -38,10 +38,13 @@ model / checkpoint / export plus a bounded wait_s.
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import hashlib
 import ipaddress
 import json
+import math
+import tempfile
 import os
 import re
 import socket
@@ -49,6 +52,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # non-Unix: the start lock is a no-op there
+    fcntl = None
 
 MAX_TEXT = 20000
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
@@ -185,10 +193,22 @@ def _redact(text: str) -> str:
     return text
 
 
+def _json_safe(obj):
+    """Replace non-finite floats (NaN/Infinity — legal in Python, not in
+    strict JSON) with strings, recursively, so output always parses."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def _out(obj) -> str:
     """Serialize to a JSON string that stays valid JSON at any size."""
     try:
-        s = json.dumps(obj, indent=2)
+        s = json.dumps(_json_safe(obj), indent=2)
     except Exception:
         s = json.dumps({"error": "unserializable Studio result"})
     if len(s) > MAX_TEXT:
@@ -339,9 +359,14 @@ def _rpc(method: str, params: dict, timeout: int = DEFAULT_TIMEOUT) -> dict:
         return {"_transport_error": True, "error": f"invalid Studio URL: {err}"}
     endpoint = url + "/mcp/"  # trailing slash required (405 without)
     try:
-        payload = json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-        }).encode()
+        try:
+            payload = json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+            }, allow_nan=False).encode()
+        except (ValueError, TypeError):
+            return {"_transport_error": True, "error": "the request contains "
+                    "a non-finite number (NaN/Infinity), which JSON cannot "
+                    "represent — fix the offending value and retry"}
         req = urllib.request.Request(endpoint, data=payload, method="POST")
         req.add_header("Content-Type", "application/json")
         # The MCP gate answers 406 without the event-stream accept type.
@@ -496,38 +521,55 @@ def upload_dataset(args, **kwargs):
         path = Path(raw_path).expanduser().resolve()
     except Exception:
         return _out({"error": "path could not be resolved"})
-    if any(part in UPLOAD_DENIED_PARTS for part in path.parts):
+    if any(part.lower() in UPLOAD_DENIED_PARTS for part in path.parts):
         return _out({"error": "refusing to upload from a credential or "
                               "config directory — copy the dataset "
                               "somewhere ordinary first"})
     try:
-        if path == _api_key_file().resolve():
+        if os.path.normcase(str(path)) == os.path.normcase(
+                str(_api_key_file().resolve())):
             return _out({"error": "refusing to upload the Studio API key file"})
     except Exception:
         pass
     if path.suffix.lower() not in UPLOAD_EXTENSIONS:
         return _out({"error": f"dataset files must be one of "
                               f"{sorted(UPLOAD_EXTENSIONS)}"})
-    try:
-        st = path.stat()
-    except OSError:
-        return _out({"error": f"file not found: {raw_path}"})
+    # Open once, with O_NOFOLLOW, and stat + read through that single
+    # descriptor: no window where the validated path can be swapped for
+    # a different file (symlink or replacement) before the read.
     import stat as _stat
-    if not _stat.S_ISREG(st.st_mode):
-        return _out({"error": "path is not a regular file"})
-    if st.st_size == 0:
-        return _out({"error": "file is empty"})
-    if st.st_size > UPLOAD_RAW_CAP:
-        return _out({"error": f"file is {st.st_size} bytes; Studio's upload "
-                              f"cap is ~{UPLOAD_ENCODED_CAP} bytes of base64, "
-                              f"so the largest raw file that fits is "
-                              f"{UPLOAD_RAW_CAP} bytes. Place larger files "
-                              "under a Studio dataset root instead and "
-                              "reference their path in the training config."})
     try:
-        data = path.read_bytes()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return _out({"error": f"file not found (or a symlink): {raw_path}"})
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            return _out({"error": "path is not a regular file"})
+        if st.st_size == 0:
+            return _out({"error": "file is empty"})
+        if st.st_size > UPLOAD_RAW_CAP:
+            return _out({"error": f"file is {st.st_size} bytes; Studio's "
+                                  f"upload cap is ~{UPLOAD_ENCODED_CAP} bytes "
+                                  f"of base64, so the largest raw file that "
+                                  f"fits is {UPLOAD_RAW_CAP} bytes. Place "
+                                  f"larger files under a Studio dataset root "
+                                  f"instead and reference their path in the "
+                                  f"training config."})
+        chunks, remaining = [], UPLOAD_RAW_CAP + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(1 << 20, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
     except OSError as e:
         return _out({"error": f"could not read file: {type(e).__name__}"})
+    finally:
+        os.close(fd)
+    if len(data) > UPLOAD_RAW_CAP:
+        return _out({"error": "file grew past the upload cap while reading"})
     encoded = base64.b64encode(data).decode()
     if len(encoded) > UPLOAD_ENCODED_CAP:
         return _out({"error": "encoded dataset exceeds Studio's upload cap"})
@@ -542,6 +584,47 @@ def upload_dataset(args, **kwargs):
                  "local": {"filename": filename or path.name,
                            "bytes": len(data),
                            "sha256": hashlib.sha256(data).hexdigest()}})
+
+
+@contextlib.contextmanager
+def _start_lock():
+    """Cross-process lock around the check-then-start / check-then-load
+    sequences, so two Hermes sessions cannot both observe an idle
+    Studio and both fire. Yields False if another check is in flight."""
+    if fcntl is None:
+        yield True
+        return
+    try:
+        fd = os.open(Path(tempfile.gettempdir()) / "unsloth-studio-start.lock",
+                     os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        yield True
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _active_training(status):
+    """(phase, job_id) from a studio_status result — nested training
+    object first, top-level fields as fallback — or None when the
+    status could not be verified at all (error or wrong shape)."""
+    if not isinstance(status, dict) or status.get("_transport_error") \
+            or "error" in status:
+        return None
+    training = status.get("training")
+    phase = job = None
+    if isinstance(training, dict):
+        phase = training.get("phase") or training.get("status")
+        job = training.get("job_id")
+    return (phase or status.get("phase") or status.get("status"),
+            job or status.get("job_id"))
 
 
 @_guarded
@@ -578,16 +661,30 @@ def start_training(args, **kwargs):
                                   "confirmation: pass confirm='START' (or "
                                   "validate_only=true to check the config "
                                   "first — validation is free)"})
-        status = _mcp_call("studio_status", {}, timeout=60)
-        training = status.get("training") if isinstance(status, dict) else None
-        phase = (training or {}).get("phase") if isinstance(training, dict) \
-            else status.get("phase") if isinstance(status, dict) else None
-        if phase == "training":
-            job = (training or {}).get("job_id") or status.get("job_id")
-            return _out({"error": "a training job is already in progress "
-                                  f"(job {job}); refusing to start a second "
-                                  "one. Follow it with unsloth_status / "
-                                  "unsloth_get_job instead."})
+        with _start_lock() as locked:
+            if not locked:
+                return _out({"error": "another start/load check is in "
+                                      "progress in a different session; "
+                                      "retry in a few seconds"})
+            active = _active_training(_mcp_call("studio_status", {},
+                                                timeout=60))
+            if active is None:
+                return _out({"error": "could not verify whether a training "
+                                      "job is already running (the status "
+                                      "call failed), so the start is refused "
+                                      "rather than risk a duplicate. Check "
+                                      "unsloth_status, then retry."})
+            phase, job = active
+            if phase == "training":
+                return _out({"error": "a training job is already in "
+                                      f"progress (job {job}); refusing to "
+                                      "start a second one. Follow it with "
+                                      "unsloth_status / unsloth_get_job "
+                                      "instead."})
+            return _out(_mcp_call("start_training", {
+                "config": config, "kind": kind,
+                "validate_only": validate_only,
+            }))
     return _out(_mcp_call("start_training", {
         "config": config, "kind": kind, "validate_only": validate_only,
     }))
@@ -620,11 +717,12 @@ def cancel_job(args, **kwargs):
         return _out({"error": "refusing to cancel a job without "
                               "confirmation: pass confirm='STOP'"})
     payload = {"kind": kind}
-    job_id = args.get("id", args.get("job_id"))
-    if job_id is not None:
-        job_id = _as_str(job_id)
+    if "id" in args or "job_id" in args:
+        job_id = _as_str(args.get("id", args.get("job_id")))
         if not job_id:
-            return _out({"error": "id must be a non-empty string"})
+            return _out({"error": "id must be a non-empty string — an "
+                                  "explicit null id is refused rather than "
+                                  "cancelling whatever job is current"})
         payload["id"] = job_id
     if args.get("save") is not None:
         save = _as_bool(args.get("save"))
@@ -695,6 +793,12 @@ def load_model(args, **kwargs):
     if len(chosen) != 1:
         return _out({"error": "pass exactly one of model / checkpoint / "
                               "export (Studio's load_model takes one target)"})
+    if "export" in chosen:
+        _p = Path(chosen["export"])
+        if _p.is_absolute() or ".." in _p.parts:
+            return _out({"error": "export must be a name relative to "
+                                  "Studio's exports directory (no absolute "
+                                  "paths, no '..')"})
     if args.get("confirm") != "LOAD":
         return _out({"error": "refusing to load without confirmation: pass "
                               "confirm='LOAD'. A load can evict the model "
@@ -711,7 +815,23 @@ def load_model(args, **kwargs):
         if wait_s is None:
             return _out({"error": "wait_s must be an integer 0-240"})
     payload["wait_s"] = wait_s
-    return _out(_mcp_call("load_model", payload, timeout=wait_s + 60))
+    with _start_lock() as locked:
+        if not locked:
+            return _out({"error": "another start/load check is in progress "
+                                  "in a different session; retry in a few "
+                                  "seconds"})
+        active = _active_training(_mcp_call("studio_status", {}, timeout=60))
+        if active is None:
+            return _out({"error": "could not verify whether training is "
+                                  "running (the status call failed), so the "
+                                  "load is refused. Check unsloth_status, "
+                                  "then retry."})
+        if active[0] == "training":
+            return _out({"error": "a training job is in progress; loading "
+                                  "a model now would fight it for memory. "
+                                  "Wait for the run to finish (unsloth_status "
+                                  "to follow it) and load then."})
+        return _out(_mcp_call("load_model", payload, timeout=wait_s + 60))
 
 
 @_guarded
@@ -766,7 +886,7 @@ def export_model(args, **kwargs):
             payload[key] = args[key]
     if "quantization" in payload:  # legacy alias from v1.0
         legacy = payload.pop("quantization")
-        payload.setdefault("quantization_method", legacy)
+        payload["quantization_method"] = legacy  # explicit top-level wins
     checkpoint = _relative_ref(payload.get("checkpoint"))
     if not checkpoint:
         return _out({"error": "checkpoint is required: a name from "
@@ -804,6 +924,8 @@ def export_model(args, **kwargs):
         if n is None:
             return _out({"error": "max_seq_length must be a positive integer"})
         payload["max_seq_length"] = n
+    if "repo_id" in payload and not _as_str(payload.get("repo_id")):
+        return _out({"error": "repo_id must be a non-empty string"})
     if payload.get("push_to_hub") and not _as_str(payload.get("repo_id")):
         return _out({"error": "push_to_hub needs a repo_id"})
     return _out(_mcp_call("export_model", payload))
