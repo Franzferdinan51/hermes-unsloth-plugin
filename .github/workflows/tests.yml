@@ -1,0 +1,24 @@
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run the plain-python test suite
+        run: python3 tests/test_plugin.py
+      - name: Secret scan (no keys, tokens, or private addresses in the tree)
+        run: |
+          if grep -rInE 'sk-unsloth-[A-Za-z0-9]|Bearer [A-Za-z0-9._-]{20,}|100\.[0-9]+\.[0-9]+\.[0-9]+|192\.168\.[0-9]+\.[0-9]+' \
+               --exclude-dir=.git --exclude-dir=.github --exclude=CHANGELOG.md . ; then
+            echo "possible secret or private address found" && exit 1
+          fi
+          echo "clean"

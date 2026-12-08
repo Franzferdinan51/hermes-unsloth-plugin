@@ -1,3 +1,24 @@
+# local configuration and secrets — never commit these
 local_config.json
+local_config.*.json
+*.local.json
+.env
+.env.*
+*api-key*
+*.key
+*.pem
+*.token
+
+# training data dropped next to the code by accident
+*.jsonl
+!tests/*.jsonl
+
+# python / os noise
 __pycache__/
 *.pyc
+.venv/
+.DS_Store
+*.log
+.audit/
+
+!local_config.example.json

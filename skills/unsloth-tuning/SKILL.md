@@ -12,13 +12,19 @@ hand.
 
 ## The start-training playbook (proven end-to-end)
 
-1. **Register the dataset first.** Small files (<= ~3 MiB) go through
-   `unsloth_upload_dataset`. Larger files must be placed *under a Studio
-   dataset root* (e.g. the datasets uploads folder) and referenced by
-   that path in `local_datasets`. A config pointing at an arbitrary
-   absolute path outside the dataset roots is rejected at start time
-   with a 400, even though validation accepts it. Verify the registered
-   copy is byte-identical to your source (sha256) before training on it.
+1. **Register the dataset first.** Small files (<= ~2.25 MiB raw —
+   Studio caps the *base64* payload at ~3 MiB) go through
+   `unsloth_upload_dataset` (gated: `confirm="UPLOAD"`; it returns the
+   local file's sha256 — the hash you compare is of your source, and
+   Studio's reply gives you the registered id/ref). Larger files must
+   be placed *under a Studio dataset root* (e.g. the datasets uploads
+   folder) and referenced by that path in `local_datasets`. A config
+   pointing at an arbitrary absolute path outside the dataset roots is
+   rejected at start time with a 400, even though validation accepts
+   it. Verify the registered copy is byte-identical to your source
+   (sha256) before training on it, then run `unsloth_check_dataset`
+   on it: the detected columns and suggested mapping must match what
+   your config assumes, or the run trains on the wrong fields.
 2. **Every run carries an eval file.** Set `local_eval_datasets` and
    `eval_steps`. A run without an eval file cannot be judged and should
    be treated as invalid. The eval set must have zero overlap with the
@@ -41,6 +47,118 @@ hand.
    consolidates the underlying knowledge. Half-scaled adapters
    (merging at 0.5 strength) have repeatedly scored *worse*, not
    safer — don't reach for them as a default.
+7. **Verify completion, then find the checkpoints.**
+   `unsloth_list_runs` with your run's `run_id` returns its saved
+   settings and loss curve — confirm the run actually finished (status,
+   final step) before judging anything. The checkpoint names that
+   `unsloth_load_model` and `unsloth_export_model` take come from
+   `unsloth_list_runs` with `include_checkpoints=true`:
+   `"<run folder>"` for the final weights, `"<run folder>/checkpoint-N"`
+   for a step checkpoint. Never guess a checkpoint path.
+
+## Before you start — pre-flight
+
+- **Disk budget.** Studio reconstructs the model on its *home volume*
+  before training, and every saved checkpoint is a full copy of the
+  adapter/weights. Estimate: (checkpoint size × number of checkpoints
+  retained) + model reconstruction space + the eventual export, and
+  confirm the home volume's free space covers it with margin *before*
+  starting. Space on other drives does not help the reconstruction
+  step. Never delete old checkpoints, runs, or exports to make room
+  without the owner's explicit per-item confirmation.
+- **Align saves and evals.** Set `save_steps` equal to `eval_steps` so
+  every checkpoint carries a score, and know your total steps
+  (rows ÷ effective batch × epochs) before you start — checkpoint
+  selection later depends on it.
+- **Audit row lengths.** `max_seq_length` must cover your longest
+  rows; silent truncation teaches truncated behavior.
+- **One complete example config** (messages-format JSONL, BF16 LoRA,
+  eval wired — adapt the names, keep the shape):
+
+```json
+{
+  "model_name": "/path/to/base-model",
+  "project_name": "my-model-v1",
+  "training_type": "LoRA/QLoRA",
+  "load_in_4bit": false,
+  "max_seq_length": 2048,
+  "local_datasets": ["<uploads path or dataset ref from registration>"],
+  "format_type": "auto",
+  "num_epochs": 1,
+  "max_steps": 0,
+  "learning_rate": "2e-4",
+  "lr_scheduler_type": "linear",
+  "warmup_steps": 10,
+  "weight_decay": 0.0,
+  "random_seed": 42,
+  "batch_size": 2,
+  "gradient_accumulation_steps": 4,
+  "lora_r": 32,
+  "lora_alpha": 64,
+  "lora_dropout": 0.0,
+  "train_on_completions": true,
+  "packing": false,
+  "finetune_vision_layers": false,
+  "finetune_language_layers": true,
+  "finetune_attention_modules": true,
+  "finetune_mlp_modules": true,
+  "local_eval_datasets": ["<uploads path or ref for the eval file>"],
+  "eval_steps": 25,
+  "save_steps": 25
+}
+```
+
+  A dataset row is one JSON object per line, e.g.
+  `{"messages": [{"role": "user", "content": "…"}, {"role": "assistant", "content": "…"}]}`.
+  Hash what you registered: `shasum -a 256 <file>` and compare with the
+  sha256 `unsloth_upload_dataset` returns for the local file.
+
+## While it runs — and when to stop
+
+- Poll `unsloth_status` every few minutes (not seconds): phase, step
+  advance, and the *eval* loss at first / middle / latest readings are
+  what you log. A run is **healthy** while steps advance and losses are
+  finite. For a long job, `unsloth_get_job` with `kind="training"` and
+  `wait_s=50` is cheaper than polling.
+- **Stop a run only when it is wedged or wrong**, never on a guess:
+  no step advance across several polls, NaN/inf loss, an OOM/crash in
+  the run record, or you discover the dataset/config was wrong — or
+  the owner orders it. Procedure: note the `job_id` from
+  `unsloth_status`, call `unsloth_stop_training` with
+  `confirm="STOP"` (it saves a checkpoint unless `save=false`), then
+  verify the phase cleared. A crash gets a root cause and a fix
+  *before* any restart. Other job kinds (a stuck export, a download)
+  are cancelled with `unsloth_cancel_job`, same gate.
+- If a start or export call times out, **do not retry blindly** — the
+  call may have taken effect. Read `unsloth_status` /
+  `unsloth_list_runs` / `unsloth_get_job` first. (The plugin also
+  refuses a real start while Studio already reports a training job in
+  progress.)
+
+## Export & ship — the post-training half
+
+1. **Export the winning checkpoint** with `unsloth_export_model`
+   (`confirm="EXPORT"`): `checkpoint` from step 7 above, `format` one
+   of `gguf` / `merged` / `lora` / `base`, and `save_directory` — a
+   single folder *name* under Studio's exports folder. For GGUF,
+   `quantization_method` is one name or a list (Studio defaults to
+   Q4_K_M; IQ quants need `imatrix=true`). Follow the job with
+   `unsloth_get_job` kind `"export"`.
+2. **Load-test the artifact where it will actually run.** An export is
+   not a model until it loads, under its own name, in the target
+   runtime (e.g. a GGUF in your inference server): check the chat
+   template, tokenizer, and architecture survive conversion, and run a
+   real prompt through it. To smoke-test a checkpoint inside Studio
+   itself, `unsloth_load_model` (`confirm="LOAD"`) — never while a
+   training run is active (they share memory), and
+   `unsloth_unload_model` (`confirm="UNLOAD"`) when you're done.
+3. **Bench it there, against the incumbent.** Same held-out bench, in
+   the target harness, trained artifact vs. the model it would
+   replace. A score for the base model is never a score for the
+   trained one.
+4. **Only then promote it** — and never swap files over a working
+   model's name before the replacement has passed steps 2–3 under a
+   name of its own.
 
 ## Config keys that matter
 
@@ -67,6 +185,7 @@ ignored, which is why step 3 (read the echo) matters.
 | `finetune_vision_layers` | `false` freezes vision on VLMs — photo failures are usually knowledge failures; teach them with text and leave the vision tower alone. |
 | `finetune_language_layers` / `finetune_attention_modules` / `finetune_mlp_modules` | Target switches. For knowledge work, include the MLP modules, not just attention. |
 | `local_eval_datasets` + `eval_steps` | The eval wiring from playbook step 2. Keep `eval_steps` equal to `save_steps` so every checkpoint has a score. |
+| `save_steps` (+ `save_total_limit`) | Checkpoint cadence and retention. Retention is a disk decision: every kept checkpoint is a full copy — budget for (size × count) in the pre-flight, and never delete old checkpoints without the owner's word. |
 
 ## LoRA recipe notes (small-domain SFT, learned the hard way)
 
@@ -101,6 +220,9 @@ ignored, which is why step 3 (read the echo) matters.
 | HTTP 405 from the MCP endpoint | Missing trailing slash — the endpoint is `/mcp/`, not `/mcp`. (The plugin handles this.) |
 | HTTP 404 from the MCP gate | MCP is not enabled in Studio. Enable it in Studio's settings; no restart needed. |
 | HTTP 401 | Missing or wrong API key. A **full-access** key is required; workflow/inference-only keys are rejected. |
+| HTTP 406 | The client didn't accept `text/event-stream`. (The plugin handles this; seeing it means something else is calling the endpoint.) |
+| The endpoint answers but doesn't look like Studio | Another service may share the port on loopback (a common :8888 collision). Point `studio_url` at the address Studio actually binds. `unsloth_list_tools` shows what the endpoint really offers. |
+| A tool's arguments are rejected by a newer/older Studio | Studio's surface drifts between builds. Call `unsloth_list_tools` and compare the live required/properties with what you sent before retrying. |
 | HTTP 409 | A job is already running. Wait for it; chain, don't race. |
 | Start fails: dataset path must be under a dataset root | The config points outside the dataset roots. Register the dataset properly (playbook step 1). |
 | Job dies: no space left on device | Studio reconstructs the model on its home volume before training. Free space on that volume; space on other drives doesn't help this step. |

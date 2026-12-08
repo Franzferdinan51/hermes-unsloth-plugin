@@ -1,1 +1,4 @@
-{"api_key_file":"~/.unsloth/studio-api-key","studio_url":"http://127.0.0.1:8888"}
+{
+  "studio_url": "http://192.0.2.10:8888",
+  "api_key_file": "~/.unsloth/studio-api-key"
+}
