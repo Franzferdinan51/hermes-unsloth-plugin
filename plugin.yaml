@@ -1,0 +1,50 @@
+name: unsloth-studio
+version: 1.0.0
+description: >-
+  Unsloth Studio for Hermes: the full tuning and training control plane.
+  Check Studio status, list models and datasets, upload datasets, start
+  and stop LoRA/QLoRA training runs (validation is free, a real start is
+  gated behind an explicit confirmation), follow run history, load and
+  unload checkpoints, and export trained models. Talks to the Studio
+  backend's MCP endpoint with stdlib HTTP only. Ships with a tuning
+  skill covering the start-training playbook and LoRA recipe field notes.
+author: Franzferdinan51
+license: MIT
+homepage: https://github.com/Franzferdinan51/hermes-unsloth-plugin
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.22.2"
+tags: [unsloth, training, fine-tuning, lora, mlx, llm]
+provides_tools:
+  - unsloth_status
+  - unsloth_list_models
+  - unsloth_list_datasets
+  - unsloth_upload_dataset
+  - unsloth_start_training
+  - unsloth_stop_training
+  - unsloth_list_runs
+  - unsloth_get_job
+  - unsloth_load_model
+  - unsloth_unload_model
+  - unsloth_export_model
+provides_hooks: []
+requires_env: []
+optional_env:
+  - name: UNSLOTH_STUDIO_URL
+    description: "Unsloth Studio backend base URL (default: http://127.0.0.1:8888, or studio_url in the plugin's local_config.json). The MCP endpoint is <url>/mcp/."
+    prompt: "Unsloth Studio backend URL"
+  - name: UNSLOTH_STUDIO_API_KEY
+    description: "Full-access Unsloth Studio API key. If unset, the key is read from the key file (default ~/.unsloth/studio-api-key). Never stored by the plugin."
+    prompt: "Unsloth Studio API key"
+  - name: UNSLOTH_STUDIO_API_KEY_FILE
+    description: "Path to a file holding the Studio API key (default: ~/.unsloth/studio-api-key, or api_key_file in local_config.json)."
+    prompt: "Unsloth Studio API key file"
+config:
+  studio_url:
+    type: string
+    required: false
+    description: "Unsloth Studio backend base URL. Can also be set via UNSLOTH_STUDIO_URL or studio_url in local_config.json next to the plugin code."
+  api_key_file:
+    type: string
+    required: false
+    description: "Path to the file holding the Studio API key. Can also be set via UNSLOTH_STUDIO_API_KEY_FILE or api_key_file in local_config.json."
