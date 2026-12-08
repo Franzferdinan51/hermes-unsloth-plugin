@@ -81,20 +81,26 @@ def _mcp_call(tool: str, arguments: dict) -> dict:
     }).encode()
     req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
+    # The MCP gate answers 406 without the event-stream accept type.
+    req.add_header("Accept", "application/json, text/event-stream")
     req.add_header("Authorization", f"Bearer {key}")
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
-            body = json.loads(resp.read().decode())
+            raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         hints = {
             401: "API key missing/invalid — a full-access key is required",
             404: "MCP endpoint not found — is MCP enabled in Studio?",
             405: "method not allowed — the endpoint needs the trailing slash",
+            406: "not acceptable — the client must accept text/event-stream",
             409: "a job is already in progress — Studio runs one job at a time",
         }
         return {"error": f"Studio HTTP {e.code}", "hint": hints.get(e.code, "")}
     except Exception as e:  # connection errors etc. — key never appears here
         return {"error": f"Studio unreachable at {_studio_url()}: {type(e).__name__}"}
+    body = _parse_rpc_body(raw)
+    if body is None:
+        return {"error": "unparseable Studio response", "raw": raw[:500]}
     if "error" in body:
         return {"error": "Studio MCP error", "detail": body["error"]}
     result = body.get("result", {})
@@ -106,6 +112,21 @@ def _mcp_call(tool: str, arguments: dict) -> dict:
             except Exception:
                 return {"text": block["text"][:MAX_TEXT]}
     return result if isinstance(result, dict) else {"result": result}
+
+
+def _parse_rpc_body(raw: str):
+    """Studio may answer with plain JSON or an SSE stream of data: lines."""
+    for line in raw.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            try:
+                return json.loads(line[5:])
+            except Exception:
+                pass
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
 
 
 def _out(obj) -> str:

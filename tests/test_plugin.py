@@ -88,6 +88,7 @@ def main():
     def fake_urlopen(req, timeout=None):
         captured["url"] = req.full_url
         captured["auth"] = req.get_header("Authorization")
+        captured["accept"] = req.get_header("Accept")
         captured["payload"] = json.loads(req.data.decode())
         return FakeResp()
 
@@ -98,6 +99,7 @@ def main():
         assert json.loads(out) == {"phase": "training"}, out
         assert captured["url"].endswith("/mcp/"), captured["url"]
         assert captured["auth"] == "Bearer test-key-not-real"
+        assert "text/event-stream" in (captured["accept"] or ""), captured
         params = captured["payload"]["params"]
         assert params["name"] == "studio_status" and params["arguments"] == {}
         # Validation path reaches the transport without a gate complaint.
