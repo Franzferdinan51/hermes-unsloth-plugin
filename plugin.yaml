@@ -1,5 +1,5 @@
 name: unsloth-studio
-version: 1.1.0
+version: 1.1.1
 description: >-
   Unsloth Studio for Hermes: the full tuning and training control plane.
   Check Studio status, list models and datasets, check a dataset's

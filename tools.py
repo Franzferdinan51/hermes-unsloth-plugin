@@ -126,15 +126,33 @@ def _studio_url():
             return None, "studio_url must not carry credentials, a query, or a fragment"
         if parts.path not in ("", "/"):
             return None, "studio_url must be a base URL (the plugin appends /mcp/)"
-        try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
-                return None, f"studio_url host {host} is not a usable Studio address"
-        except ValueError:
-            pass  # a hostname, not an IP literal
+        ip = _host_ip(host)
+        if ip is not None and (ip.is_link_local or ip.is_unspecified
+                               or ip.is_multicast):
+            return None, f"studio_url host {host} is not a usable Studio address"
     except Exception:
         return None, "studio_url is not a parseable URL"
     return url, None
+
+
+def _host_ip(host: str):
+    """The IP a host literal denotes, in ANY encoding — dotted quad,
+    decimal/hex/octal inet_aton forms, or an IPv4-mapped IPv6 — or None
+    if the host is a DNS name. A plain ip_address() check is bypassed
+    by '2852039166' or '0xa9fea9fe' for 169.254.169.254; inet_aton
+    parses exactly the forms the resolver would."""
+    try:
+        ip = ipaddress.ip_address(host)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return mapped if mapped is not None else ip
+    except ValueError:
+        pass
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", host) and any(c.isdigit() for c in host):
+        try:
+            return ipaddress.ip_address(socket.inet_aton(host))
+        except Exception:
+            return None
+    return None
 
 
 def _api_key_file() -> Path:
@@ -174,12 +192,22 @@ def _out(obj) -> str:
     except Exception:
         s = json.dumps({"error": "unserializable Studio result"})
     if len(s) > MAX_TEXT:
+        preview = s[: MAX_TEXT - 600]
+        # The cut can slice the API key mid-string, leaving a fragment
+        # that full-string redaction cannot match. Strip any key prefix
+        # (>= 6 chars) sitting at the cut before wrapping the preview.
+        key = _api_key()
+        if key:
+            for n in range(min(len(key) - 1, 128), 5, -1):
+                if preview.endswith(key[:n]):
+                    preview = preview[:-n] + "…[cut]"
+                    break
         s = json.dumps({
             "truncated": True,
             "note": "Result exceeded the output limit; the preview is a "
                     "string excerpt, not the full JSON document. Narrow "
                     "the request (e.g. limit/offset, run_id, model).",
-            "preview": s[: MAX_TEXT - 600],
+            "preview": preview,
         }, indent=2)
     return _redact(s)
 

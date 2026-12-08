@@ -136,7 +136,7 @@ def test_registration_and_manifest():
         assert f"- {name}" in manifest, f"{name} missing from plugin.yaml"
         assert f"`{name}`" in (PLUGIN_DIR / "README.md").read_text(), \
             f"{name} missing from README tool table"
-    assert 'version: 1.1.0' in manifest
+    assert 'version: 1.1.1' in manifest
     assert "config_schema:" in manifest and "\nconfig:\n" not in manifest
     print(f"ok: registered {len(ctx.tools)} tools + skill, manifest/README agree")
 
@@ -432,6 +432,40 @@ def test_example_config_and_hermes_settings():
     PKG.register(ctx)
     assert TOOLS._studio_url()[0] == "http://settings.example:9000"
     print("ok: example config keys valid; Hermes settings reach the resolver")
+
+
+def test_truncation_never_leaks_key_fragment():
+    # Regression (found by grok-local's probe review of 1.1.0): the
+    # truncation cut can slice the key mid-string, leaving a prefix
+    # fragment that whole-key redaction cannot match.
+    key_on()
+    pad = TOOLS.MAX_TEXT - 600
+    filler = pad - len('{\n  "text": "') - 10
+    obj = {"text": "x" * filler + KEY + "y" * 5000}
+    out = TOOLS._out(obj)
+    parsed = json.loads(out)
+    assert parsed["truncated"] is True
+    assert KEY not in out
+    for n in range(6, len(KEY)):
+        assert not parsed["preview"].endswith(KEY[:n]), f"fragment of {n} chars leaked"
+    print("ok: truncation cut strips any key fragment at the boundary")
+
+
+def test_url_encoded_ip_bypasses():
+    # Regression (same review): decimal/hex/IPv4-mapped forms of a
+    # link-local address sailed past a plain ip_address() check.
+    key_on()
+    opener = install_opener(lambda p, r: rpc_result({}))
+    for bad in ("http://2852039166:8888", "http://0xa9fea9fe:8888",
+                "http://[::ffff:169.254.169.254]:8888"):
+        os.environ["UNSLOTH_STUDIO_URL"] = bad
+        out = json.loads(TOOLS.studio_status({}))
+        assert "invalid Studio URL" in out["error"], (bad, out)
+    for good in ("http://0177.0.0.1:8888", "http://0x7f.1:8888"):
+        os.environ["UNSLOTH_STUDIO_URL"] = good
+        assert TOOLS._studio_url()[1] is None, good  # encoded loopback is still loopback
+    assert opener.calls == []
+    print("ok: encoded-IP metadata addresses refused; encoded loopback still works")
 
 
 TESTS = [v for k, v in sorted(list(globals().items())) if k.startswith("test_")]

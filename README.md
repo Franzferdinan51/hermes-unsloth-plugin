@@ -1,6 +1,6 @@
 # Unsloth Studio for Hermes
 
-A Hermes plugin (v1.1.0, requires Hermes ≥ 0.22.2, Python ≥ 3.10) that
+A Hermes plugin (v1.1.1, requires Hermes ≥ 0.22.2, Python ≥ 3.10) that
 puts the whole Unsloth Studio tuning and training workflow in your
 agent's hands: status, models, datasets, training runs, jobs, checkpoint
 loading, and exports — plus a tuning skill with the start-training

@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.1 — 2026-12-08
+
+Fixes from the Grok-Local (Qwen4-35B-A3B, LM Studio) probe review of
+1.1.0 — both reproduced with probes there and re-verified here:
+
+- **Key fragment leak at the truncation cut.** `_out`'s preview could
+  slice the API key mid-string, leaving a prefix fragment (a probe
+  recovered 22 of 23 characters) that whole-key redaction can't match.
+  The preview now strips any key prefix (>= 6 chars) at the cut point.
+- **Encoded-IP bypass of the metadata-address check.** `studio_url`
+  hosts in decimal (`2852039166`), hex (`0xa9fea9fe`), or IPv4-mapped
+  IPv6 (`::ffff:169.254.169.254`) form denoted 169.254.169.254 while
+  passing the plain `ip_address()` check. Host literals are now
+  resolved through `inet_aton` semantics — exactly the forms the
+  resolver would accept — and IPv4-mapped addresses are checked as
+  their mapped IPv4. Encoded loopback forms still work.
+- Regression tests for both. (The review session itself hit its time
+  box before delivering a full report; its remaining probe leads were
+  the two above, both confirmed independently before fixing.)
+
 ## 1.1.0 — 2026-12-08
 
 Full audit release (multi-reviewer pass: code, security, coverage,
